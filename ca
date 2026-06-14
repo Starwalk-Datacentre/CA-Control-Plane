@@ -1,0 +1,48 @@
+#!/bin/bash
+# ca — certificate authority control plane CLI
+# Usage: ca <command> [flags]
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+VERSION="0.1.0"
+
+usage() {
+  cat <<EOF
+
+  ca v$VERSION — certificate authority control plane
+
+  Usage:
+    ca <command> [flags]
+
+  Commands:
+    add-node    Enroll a new node into the CA
+    remove      Remove a node from the CA registry
+    renew       Renew certs on a node, domain, or all nodes
+    list        List all enrolled nodes
+    status      Show live status of all nodes and their certs
+
+  Run 'ca <command> --help' for flags.
+
+EOF
+  exit 0
+}
+
+[[ $# -eq 0 ]] && usage
+
+COMMAND="$1"; shift
+
+case "$COMMAND" in
+  add-node) bash "$SCRIPT_DIR/commands/add-node.sh"  "$@" ;;
+  remove)   bash "$SCRIPT_DIR/commands/remove.sh"    "$@" ;;
+  renew)    bash "$SCRIPT_DIR/commands/renew.sh"     "$@" ;;
+  list)     bash "$SCRIPT_DIR/commands/list.sh"      "$@" ;;
+  status)   bash "$SCRIPT_DIR/commands/status.sh"    "$@" ;;
+  --version|-v) echo "ca v$VERSION" ;;
+  --help|-h)    usage ;;
+  *)
+    echo "[✗] Unknown command: $COMMAND"
+    echo "    Run 'ca --help' for usage"
+    exit 1
+    ;;
+esac
