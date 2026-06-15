@@ -7,61 +7,53 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REGISTRY="$SCRIPT_DIR/config/nodes.json"
 
-[[ ! -f "$REGISTRY" ]] && echo "No nodes enrolled yet." && exit 0
+[[ ! -f "$REGISTRY" ]] && echo "No registry found." && exit 0
 
 python3 - "$REGISTRY" << 'PYEOF'
 import json, sys
 
-registry_path = sys.argv[1]
-
-with open(registry_path) as f:
+with open(sys.argv[1]) as f:
     data = json.load(f)
 
-nodes = data.get("nodes", [])
+nodes  = data.get("nodes", [])
+routes = data.get("routes", [])
+
+divider = "─" * 80
+
+print()
+print(divider)
+print(f"  NODES ({len(nodes)})")
+print(divider)
 
 if not nodes:
-    print("No nodes enrolled yet.")
-    sys.exit(0)
-
-col_name    = 16
-col_ip      = 16
-col_distro  = 10
-col_status  = 12
-col_renewed = 22
-
-header = (
-    f"{'NAME':<{col_name}}"
-    f"{'IP':<{col_ip}}"
-    f"{'DISTRO':<{col_distro}}"
-    f"{'STATUS':<{col_status}}"
-    f"{'LAST RENEWED':<{col_renewed}}"
-    f"DOMAINS"
-)
-divider = "─" * 100
+    print("  none enrolled yet")
+else:
+    for node in nodes:
+        name    = node.get("name","—")
+        ip      = node.get("ip","—")
+        distro  = node.get("distro_family","—")
+        status  = node.get("status","—")
+        renewed = node.get("last_renewed") or "never"
+        svcs    = node.get("services", [])
+        svc_names = ", ".join(s["name"] for s in svcs) if svcs else "none"
+        print(f"  {name:<18} {ip:<18} {distro:<10} {status:<12} renewed:{renewed}")
+        print(f"    services: {svc_names}")
 
 print()
 print(divider)
-print(header)
+print(f"  ROUTES ({len(routes)})")
 print(divider)
 
-for node in nodes:
-    name    = node.get("name", "—")
-    ip      = node.get("ip", "—")
-    distro  = node.get("distro_family", "—")
-    status  = node.get("status", "—")
-    domains = ", ".join(node.get("domains", [])) or "—"
-    renewed = node.get("last_renewed") or "never"
-
-    print(
-        f"{name:<{col_name}}"
-        f"{ip:<{col_ip}}"
-        f"{distro:<{col_distro}}"
-        f"{status:<{col_status}}"
-        f"{renewed:<{col_renewed}}"
-        f"{domains}"
-    )
+if not routes:
+    print("  none configured yet")
+else:
+    for r in routes:
+        renewed = r.get("last_renewed") or "never"
+        print(f"  {r['name']:<20} {r['domain']}")
+        print(f"    outreach : {r['outreach_node']}  →  app: {r['app_node']} ({r['app_ip']}:{r['app_port']})")
+        print(f"    certs    : {r['outreach_cert']}.crt  /  {r['app_cert_name']}.crt")
+        print(f"    renewed  : {renewed}")
+        print()
 
 print(divider)
-print(f"  {len(nodes)} node(s) enrolled")
-print()
 PYEOF

@@ -1,6 +1,5 @@
 #!/bin/bash
 # ca — certificate authority control plane CLI
-# Usage: ca <command> [flags]
 
 set -euo pipefail
 
@@ -15,12 +14,18 @@ usage() {
   Usage:
     ca <command> [flags]
 
-  Commands:
-    add-node    Enroll a new node into the CA
-    remove      Remove a node from the CA registry
-    renew       Renew certs on a node, domain, or all nodes
-    list        List all enrolled nodes
-    status      Show live status of all nodes and their certs
+  Node management:
+    add-node      Enroll a new node into the CA
+    remove        Remove a node from the registry
+    add-service   Register a service on an enrolled node
+
+  mTLS routes:
+    add-route     Register an mTLS route (outreach → app, generates cert pair)
+
+  Certificate operations:
+    renew         Renew certs  --route | --node | --domain | --all
+    list          List all nodes and routes
+    status        Live cert expiry and service health
 
   Run 'ca <command> --help' for flags.
 
@@ -33,11 +38,13 @@ EOF
 COMMAND="$1"; shift
 
 case "$COMMAND" in
-  add-node) bash "$SCRIPT_DIR/commands/add-node.sh"  "$@" ;;
-  remove)   bash "$SCRIPT_DIR/commands/remove.sh"    "$@" ;;
-  renew)    bash "$SCRIPT_DIR/commands/renew.sh"     "$@" ;;
-  list)     bash "$SCRIPT_DIR/commands/list.sh"      "$@" ;;
-  status)   bash "$SCRIPT_DIR/commands/status.sh"    "$@" ;;
+  add-node)    bash "$SCRIPT_DIR/commands/add-node.sh"    "$@" ;;
+  remove)      bash "$SCRIPT_DIR/commands/remove.sh"      "$@" ;;
+  add-service) bash "$SCRIPT_DIR/commands/add-service.sh" "$@" ;;
+  add-route)   bash "$SCRIPT_DIR/commands/add-route.sh"   "$@" ;;
+  renew)       bash "$SCRIPT_DIR/commands/renew.sh"       "$@" ;;
+  list)        bash "$SCRIPT_DIR/commands/list.sh"        "$@" ;;
+  status)      bash "$SCRIPT_DIR/commands/status.sh"      "$@" ;;
   --version|-v) echo "ca v$VERSION" ;;
   --help|-h)    usage ;;
   *)

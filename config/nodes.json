@@ -1,24 +1,4 @@
 {
-  "nodes": [
-    {
-      "name": "grafana-01",
-      "ip": "192.168.1.50",
-      "ssh_port": 22,
-      "cert_user": "cert",
-      "key": "/opt/ca/keys/grafana-01_ed25519",
-      "fingerprint": "SHA256:abc...",
-      "distro_family": "debian",
-      "services": {
-        "ssh": "ssh",
-        "nginx": "nginx",
-        "reload_cmd": "sudo /bin/systemctl reload nginx"
-      },
-      "domains": [
-        "grafana.skillhivelabs.com"
-      ],
-      "enrolled_at": "2026-06-14T10:00:00Z",
-      "status": "enrolled",
-      "last_renewed": null
-    }
-  ]
+  "nodes": [],
+  "routes": []
 }

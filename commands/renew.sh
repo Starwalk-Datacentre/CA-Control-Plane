@@ -1,6 +1,7 @@
 #!/bin/bash
 # commands/renew.sh
 # ca renew --node <name>
+# ca renew --route <name>
 # ca renew --domain <domain>
 # ca renew --all
 
@@ -8,27 +9,30 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 REGISTRY="$SCRIPT_DIR/config/nodes.json"
-LOCAL_CERT_DIR="/etc/certs"
-CA_CERT="$HOME/.step/certs/root_ca.crt"
-CA_COMBINED_CERT="$HOME/.step/certs/combined_root.crt"
-CA_KEY="$HOME/.step/secrets/root_ca_key"
-CA_PASS_FILE="$HOME/.step/secrets/ca_pass.txt"
+CA_CONF="$SCRIPT_DIR/config/ca.conf"
+
+[[ ! -f "$CA_CONF"  ]] && echo "[✗] CA config not found — has install.sh been run?" && exit 1
+[[ ! -f "$REGISTRY" ]] && echo "[✗] Registry not found" && exit 1
+
+source "$CA_CONF"
 
 usage() {
   cat <<EOF
 Usage:
-  ca renew --node <name>       Renew all certs on a specific node
-  ca renew --domain <domain>   Renew cert for a specific domain
-  ca renew --all               Renew all certs on all nodes
+  ca renew --route <name>      Renew the mTLS cert pair for a route
+  ca renew --node <name>       Renew all certs (routes) touching a node
+  ca renew --domain <domain>   Renew cert pair for a domain
+  ca renew --all               Renew everything
 EOF
   exit 0
 }
 
-NODE="" DOMAIN="" ALL=false
+NODE="" ROUTE="" DOMAIN="" ALL=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --node)    NODE="$2";   shift 2 ;;
+    --route)   ROUTE="$2";  shift 2 ;;
     --domain)  DOMAIN="$2"; shift 2 ;;
     --all)     ALL=true;    shift ;;
     --help|-h) usage ;;
@@ -36,166 +40,268 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -z "$NODE" && -z "$DOMAIN" && "$ALL" == false ]] && usage
+[[ -z "$NODE" && -z "$ROUTE" && -z "$DOMAIN" && "$ALL" == false ]] && usage
 
-# ── Helper: renew all domains on a single node entry ─────────────────────────
-renew_node() {
-  local node_json="$1"
+PLAINTEXT_KEY=$(mktemp)
+chmod 600 "$PLAINTEXT_KEY"
 
-  local name ip port cert_user key reload_cmd
-  name="$(echo "$node_json"        | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['name'])")"
-  ip="$(echo "$node_json"          | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['ip'])")"
-  port="$(echo "$node_json"        | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('ssh_port',22))")"
-  cert_user="$(echo "$node_json"   | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['cert_user'])")"
-  key="$(echo "$node_json"         | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['key'])")"
-  reload_cmd="$(echo "$node_json"  | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['services']['reload_cmd'])")"
-  domains="$(echo "$node_json"     | python3 -c "import sys,json; d=json.load(sys.stdin); [print(x) for x in d.get('domains',[])]")"
+if ! openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -d \
+  -in  "$CA_KEY_ENC" \
+  -out "$PLAINTEXT_KEY" \
+  -pass "file:$CA_PASS_FILE" 2>/dev/null; then
+  rm -f "$PLAINTEXT_KEY"
+  echo "[✗] Failed to decrypt root CA key"
+  exit 1
+fi
 
-  echo "[*] Renewing node: $name ($ip)"
+trap 'shred -u "$PLAINTEXT_KEY" 2>/dev/null || rm -f "$PLAINTEXT_KEY"' EXIT
+echo "[✓] Root CA key decrypted (ephemeral)"
 
-  if [[ -z "$domains" ]]; then
-    echo "[!] No domains configured for $name — skipping"
-    return
-  fi
+get_node() {
+  local node_name="$1"
+  python3 - "$REGISTRY" "$node_name" << 'PYEOF'
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+match = next((n for n in data["nodes"] if n["name"] == sys.argv[2]), None)
+if not match:
+    print(f"[✗] Node '{sys.argv[2]}' not found in registry", file=sys.stderr)
+    sys.exit(1)
+print(json.dumps(match))
+PYEOF
+}
 
-  while IFS= read -r domain; do
-    [[ -z "$domain" ]] && continue
-    renew_domain_on_node "$domain" "$name" "$ip" "$port" "$cert_user" "$key" "$reload_cmd"
-  done <<< "$domains"
+issue_and_push() {
+  local cert_name="$1"   
+  local cn="$2"          
+  local sans_json="$3"   
+  local type="$4"        
+  local node_ip="$5"
+  local node_port="$6"
+  local cert_user="$7"
+  local node_key="$8"
 
-  # Reload once after all certs pushed
-  echo "[*] Reloading nginx on $name..."
-  ssh -i "$key" \
+  local cert_file="${LOCAL_CERT_DIR}/${cert_name}.crt"
+  local key_file="${LOCAL_CERT_DIR}/${cert_name}.key"
+
+  mkdir -p "$LOCAL_CERT_DIR"
+
+  local san_flags=()
+  while IFS= read -r san; do
+    san_flags+=(--san "$san")
+  done < <(python3 -c "import json,sys; [print(s) for s in json.loads(sys.argv[1])]" "$sans_json")
+
+  local eku
+  case "$type" in
+    server) eku="serverAuth" ;;
+    client) eku="clientAuth" ;;
+    both)   eku="serverAuth,clientAuth" ;;
+  esac
+
+  step certificate create "$cn" \
+    "$cert_file" "$key_file" \
+    "${san_flags[@]}" \
+    --profile leaf \
+    --ca "$CA_CERT" \
+    --ca-key "$PLAINTEXT_KEY" \
+    --no-password \
+    --insecure \
+    --not-after 25h \
+    --set "extendedKeyUsage=${eku}" \
+    --force
+
+  echo "    [issued] ${cert_name}.crt  cn=${cn}  type=${type}"
+
+  scp -i "$node_key" \
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
+    -P "$node_port" \
+    "$cert_file" "${cert_user}@${node_ip}:${REMOTE_CERT_DIR}/${cert_name}.crt.tmp"
+
+  scp -i "$node_key" \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -P "$node_port" \
+    "$key_file" "${cert_user}@${node_ip}:${REMOTE_CERT_DIR}/${cert_name}.key.tmp"
+
+  scp -i "$node_key" \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -P "$node_port" \
+    "$CA_CERT" "${cert_user}@${node_ip}:${REMOTE_CERT_DIR}/root_ca.crt"
+
+  ssh -i "$node_key" \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o BatchMode=yes \
+    -p "$node_port" \
+    "${cert_user}@${node_ip}" \
+    "mv ${REMOTE_CERT_DIR}/${cert_name}.crt.tmp ${REMOTE_CERT_DIR}/${cert_name}.crt && \
+     mv ${REMOTE_CERT_DIR}/${cert_name}.key.tmp ${REMOTE_CERT_DIR}/${cert_name}.key"
+
+  echo "    [pushed]  ${cert_name}.crt/.key → ${node_ip}"
+}
+
+reload_nginx() {
+  local node_json="$1"
+  local ip port cert_user node_key reload_cmd
+  ip=$(echo "$node_json"        | python3 -c "import sys,json; print(json.load(sys.stdin)['ip'])")
+  port=$(echo "$node_json"      | python3 -c "import sys,json; print(json.load(sys.stdin).get('ssh_port',22))")
+  cert_user=$(echo "$node_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['cert_user'])")
+  node_key=$(echo "$node_json"  | python3 -c "import sys,json; print(json.load(sys.stdin)['key'])")
+  name=$(echo "$node_json"      | python3 -c "import sys,json; print(json.load(sys.stdin)['name'])")
+
+  reload_cmd=$(echo "$node_json" | python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+svc = next((s for s in data.get('services',[]) if s['name']=='nginx'), None)
+print(svc['reload_cmd'] if svc else 'sudo /bin/systemctl reload nginx')
+")
+
+  echo "    [reload]  nginx on $name ($ip)"
+  ssh -i "$node_key" \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o BatchMode=yes \
     -p "$port" \
     "${cert_user}@${ip}" \
     "$reload_cmd"
+}
 
-  # Update last_renewed in registry
-  python3 - << PYEOF
-import json
+renew_route() {
+  local route_json="$1"
+
+  local rname domain outreach_node app_node app_ip app_port app_cert outreach_cert
+  rname=$(echo "$route_json"         | python3 -c "import sys,json; print(json.load(sys.stdin)['name'])")
+  domain=$(echo "$route_json"        | python3 -c "import sys,json; print(json.load(sys.stdin)['domain'])")
+  outreach_node=$(echo "$route_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['outreach_node'])")
+  app_node=$(echo "$route_json"      | python3 -c "import sys,json; print(json.load(sys.stdin)['app_node'])")
+  app_ip=$(echo "$route_json"        | python3 -c "import sys,json; print(json.load(sys.stdin)['app_ip'])")
+  app_port=$(echo "$route_json"      | python3 -c "import sys,json; print(json.load(sys.stdin)['app_port'])")
+  app_cert=$(echo "$route_json"      | python3 -c "import sys,json; print(json.load(sys.stdin)['app_cert_name'])")
+  outreach_cert=$(echo "$route_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['outreach_cert'])")
+
+  echo ""
+  echo "[*] Route: $rname  ($domain)"
+  echo "    $outreach_node → $app_node ($app_ip:$app_port)"
+
+  local outreach_json app_json
+  outreach_json=$(get_node "$outreach_node")
+  app_json=$(get_node "$app_node")
+
+  local outreach_ip outreach_port outreach_user outreach_key
+  outreach_ip=$(echo "$outreach_json"   | python3 -c "import sys,json; print(json.load(sys.stdin)['ip'])")
+  outreach_port=$(echo "$outreach_json" | python3 -c "import sys,json; print(json.load(sys.stdin).get('ssh_port',22))")
+  outreach_user=$(echo "$outreach_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['cert_user'])")
+  outreach_key=$(echo "$outreach_json"  | python3 -c "import sys,json; print(json.load(sys.stdin)['key'])")
+
+  local app_ssh_port app_user app_key
+  app_ssh_port=$(echo "$app_json" | python3 -c "import sys,json; print(json.load(sys.stdin).get('ssh_port',22))")
+  app_user=$(echo "$app_json"     | python3 -c "import sys,json; print(json.load(sys.stdin)['cert_user'])")
+  app_key=$(echo "$app_json"      | python3 -c "import sys,json; print(json.load(sys.stdin)['key'])")
+
+  local outreach_node_ip
+  outreach_node_ip=$(echo "$outreach_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['ip'])")
+  local outreach_sans
+  outreach_sans=$(python3 -c "import json; print(json.dumps(['$domain', '$outreach_node_ip']))")
+
+  echo ""
+  echo "  -- Outreach client cert --"
+  issue_and_push \
+    "$outreach_cert" \
+    "$domain" \
+    "$outreach_sans" \
+    "client" \
+    "$outreach_ip" "$outreach_port" "$outreach_user" "$outreach_key"
+
+  local app_sans
+  app_sans=$(python3 -c "import json; print(json.dumps(['$app_cert', '$app_ip']))")
+
+  echo ""
+  echo "  -- App server cert --"
+  issue_and_push \
+    "$app_cert" \
+    "$app_cert" \
+    "$app_sans" \
+    "server" \
+    "$app_ip" "$app_ssh_port" "$app_user" "$app_key"
+
+  echo ""
+  reload_nginx "$outreach_json"
+  reload_nginx "$app_json"
+
+  python3 - "$REGISTRY" "$rname" << 'PYEOF'
+import json, sys
 from datetime import datetime, timezone
-
-with open("$REGISTRY") as f:
+with open(sys.argv[1]) as f:
     data = json.load(f)
-
-for node in data["nodes"]:
-    if node["name"] == "$name":
-        node["last_renewed"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-with open("$REGISTRY", "w") as f:
+for route in data.get("routes", []):
+    if route["name"] == sys.argv[2]:
+        route["last_renewed"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+with open(sys.argv[1], "w") as f:
     json.dump(data, f, indent=2)
 PYEOF
 
-  echo "[✓] $name renewed"
-}
-
-# ── Helper: issue + push a single domain cert ─────────────────────────────────
-renew_domain_on_node() {
-  local domain="$1" name="$2" ip="$3" port="$4" cert_user="$5" key="$6" reload_cmd="$7"
-
-  echo "  -> $domain"
-
-  local cert_file="${LOCAL_CERT_DIR}/${domain}.crt"
-  local key_file="${LOCAL_CERT_DIR}/${domain}.key"
-
-  step certificate create "$domain" \
-    "$cert_file" \
-    "$key_file" \
-    --san "$domain" \
-    --san "$ip" \
-    --profile leaf \
-    --ca "$CA_CERT" \
-    --ca-key "$CA_KEY" \
-    --ca-password-file "$CA_PASS_FILE" \
-    --no-password \
-    --insecure \
-    --not-after 24h \
-    --force
-
-  # Atomic push — write to tmp, then mv on node
-  scp -i "$key" \
-    -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null \
-    -P "$port" \
-    "$cert_file" "${cert_user}@${ip}:/etc/certs/${domain}.crt.tmp"
-
-  scp -i "$key" \
-    -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null \
-    -P "$port" \
-    "$key_file" "${cert_user}@${ip}:/etc/certs/${domain}.key.tmp"
-
-  # Push combined CA cert
-  scp -i "$key" \
-    -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null \
-    -P "$port" \
-    "$CA_COMBINED_CERT" "${cert_user}@${ip}:/etc/certs/root_ca.crt"
-
-  # Atomic rename on node
-  ssh -i "$key" \
-    -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null \
-    -p "$port" \
-    "${cert_user}@${ip}" \
-    "mv /etc/certs/${domain}.crt.tmp /etc/certs/${domain}.crt && \
-     mv /etc/certs/${domain}.key.tmp /etc/certs/${domain}.key"
+  echo ""
+  echo "[✓] Route '$rname' cert pair renewed"
 }
 
 # ── Dispatch ──────────────────────────────────────────────────────────────────
+echo ""
+echo "=== ca renew — $(date -u '+%Y-%m-%d %H:%M:%S UTC') ==="
+
 if [[ "$ALL" == true ]]; then
-  echo "[*] Renewing all nodes..."
-  python3 -c "
+  echo "[*] Renewing all routes..."
+  python3 - "$REGISTRY" << 'PYEOF' | while IFS= read -r route_json; do
 import json, sys
-with open('$REGISTRY') as f:
+with open(sys.argv[1]) as f:
     data = json.load(f)
-for node in data['nodes']:
-    print(json.dumps(node))
-" | while IFS= read -r node_json; do
-    renew_node "$node_json"
+for route in data.get("routes", []):
+    print(json.dumps(route))
+PYEOF
+    renew_route "$route_json"
   done
 
-elif [[ -n "$NODE" ]]; then
-  node_json="$(python3 -c "
+elif [[ -n "$ROUTE" ]]; then
+  route_json=$(python3 - "$REGISTRY" "$ROUTE" << 'PYEOF'
 import json, sys
-with open('$REGISTRY') as f:
+with open(sys.argv[1]) as f:
     data = json.load(f)
-match = next((n for n in data['nodes'] if n['name'] == '$NODE'), None)
+match = next((r for r in data.get("routes",[]) if r["name"] == sys.argv[2]), None)
 if not match:
-    print('NOT_FOUND')
-    sys.exit(1)
+    print(f"[✗] Route '{sys.argv[2]}' not found", file=sys.stderr); sys.exit(1)
 print(json.dumps(match))
-")"
-  renew_node "$node_json"
+PYEOF
+  )
+  renew_route "$route_json"
+
+elif [[ -n "$NODE" ]]; then
+  echo "[*] Renewing all routes touching node: $NODE"
+  python3 - "$REGISTRY" "$NODE" << 'PYEOF' | while IFS= read -r route_json; do
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+node_name = sys.argv[2]
+for route in data.get("routes", []):
+    if route["outreach_node"] == node_name or route["app_node"] == node_name:
+        print(json.dumps(route))
+PYEOF
+    renew_route "$route_json"
+  done
 
 elif [[ -n "$DOMAIN" ]]; then
-  node_json="$(python3 -c "
+  route_json=$(python3 - "$REGISTRY" "$DOMAIN" << 'PYEOF'
 import json, sys
-with open('$REGISTRY') as f:
+with open(sys.argv[1]) as f:
     data = json.load(f)
-match = next((n for n in data['nodes'] if '$DOMAIN' in n.get('domains', [])), None)
+match = next((r for r in data.get("routes",[]) if r["domain"] == sys.argv[2]), None)
 if not match:
-    print('NOT_FOUND')
-    sys.exit(1)
+    print(f"[✗] No route found for domain '{sys.argv[2]}'", file=sys.stderr); sys.exit(1)
 print(json.dumps(match))
-")"
-  name="$(echo "$node_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['name'])")"
-  ip="$(echo "$node_json"   | python3 -c "import sys,json; print(json.load(sys.stdin)['ip'])")"
-  port="$(echo "$node_json" | python3 -c "import sys,json; print(json.load(sys.stdin).get('ssh_port',22))")"
-  cert_user="$(echo "$node_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['cert_user'])")"
-  key="$(echo "$node_json"       | python3 -c "import sys,json; print(json.load(sys.stdin)['key'])")"
-  reload_cmd="$(echo "$node_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['services']['reload_cmd'])")"
-
-  renew_domain_on_node "$DOMAIN" "$name" "$ip" "$port" "$cert_user" "$key" "$reload_cmd"
-
-  ssh -i "$key" \
-    -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null \
-    -p "$port" \
-    "${cert_user}@${ip}" \
-    "$reload_cmd"
-
-  echo "[✓] $DOMAIN renewed"
+PYEOF
+  )
+  renew_route "$route_json"
 fi
+
+echo ""
+echo "=== done ==="

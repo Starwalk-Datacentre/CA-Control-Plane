@@ -1,18 +1,16 @@
 #!/bin/bash
 # lib/distro.sh
-# Source this file. Sets DISTRO_FAMILY, PKG_INSTALL, SSH_SERVICE, NGINX_SERVICE.
 
 detect_distro() {
-  if [[ -f /etc/os-release ]]; then
-    . /etc/os-release
-    DISTRO_ID="${ID,,}"
-    DISTRO_ID_LIKE="${ID_LIKE,,}"
-  else
+  if [[ ! -f /etc/os-release ]]; then
     echo "[✗] Cannot detect OS — /etc/os-release missing" >&2
     exit 1
   fi
 
-  # Resolve family
+  . /etc/os-release
+  DISTRO_ID="${ID,,}"
+  DISTRO_ID_LIKE="${ID_LIKE,,}"
+
   if [[ "$DISTRO_ID" =~ ^(ubuntu|debian|linuxmint|pop)$ ]] \
   || [[ "$DISTRO_ID_LIKE" =~ debian ]]; then
     DISTRO_FAMILY="debian"
@@ -38,7 +36,6 @@ detect_distro() {
     SSH_SERVICE="sshd"
   fi
 
-  # nginx is nginx everywhere
   NGINX_SERVICE="nginx"
 }
 

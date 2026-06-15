@@ -1,22 +1,8 @@
 #!/bin/bash
 # install.sh — ca control plane full installer
-#
-# What this does:
-#   1. Installs dependencies (step CLI, sshpass, etc.)
-#   2. Interactively prompts for CA identity
-#   3. Initialises the step CA
-#   4. Encrypts the root CA key with a passphrase (stored separately)
-#   5. Installs the ca CLI to /usr/local/bin
-#   6. Sets up directory structure
-#   7. Configures cron for automatic daily renewal
-#   8. Locks down the CA directory permissions
-#
-# Run as root or with sudo on the control plane machine.
-# Control plane must be Ubuntu/Debian — this is enforced.
 
 set -euo pipefail
 
-# ── Colour helpers ─────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
 
@@ -26,10 +12,8 @@ warn()    { echo -e "${YELLOW}[!]${RESET} $*"; }
 fail()    { echo -e "${RED}[✗]${RESET} $*"; exit 1; }
 heading() { echo -e "\n${BOLD}$*${RESET}"; }
 
-# ── Must be root ───────────────────────────────────────────────────────────────
 [[ "$EUID" -ne 0 ]] && fail "Run as root or with sudo"
 
-# ── Must be Debian/Ubuntu ──────────────────────────────────────────────────────
 if [[ -f /etc/os-release ]]; then
   . /etc/os-release
   DISTRO_ID="${ID,,}"
@@ -42,7 +26,6 @@ else
   fail "Cannot detect OS — /etc/os-release missing"
 fi
 
-# ── Paths ──────────────────────────────────────────────────────────────────────
 CA_DIR="/opt/ca"
 BIN_DIR="/usr/local/bin"
 STEP_VERSION="0.28.7"
@@ -50,16 +33,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 CRON_FILE="/etc/cron.d/ca-renewal"
 LOG_FILE="$CA_DIR/logs/renewal.log"
 
-# ── Banner ─────────────────────────────────────────────────────────────────────
 echo ""
 echo -e "${BOLD}╔══════════════════════════════════════════════════════╗${RESET}"
 echo -e "${BOLD}║         CA Control Plane Installer                   ║${RESET}"
 echo -e "${BOLD}╚══════════════════════════════════════════════════════╝${RESET}"
 echo ""
 
-# ══════════════════════════════════════════════════════════════════════════════
 heading "Step 1 — Dependencies"
-# ══════════════════════════════════════════════════════════════════════════════
 
 info "Updating apt..."
 apt-get update -q
@@ -77,7 +57,6 @@ apt-get install -y -q \
 
 ok "Dependencies installed"
 
-# ── Install step CLI ───────────────────────────────────────────────────────────
 if command -v step &>/dev/null; then
   ok "step CLI already installed: $(step version 2>/dev/null | head -1)"
 else
@@ -101,23 +80,19 @@ else
   ok "step CLI installed: $(step version 2>/dev/null | head -1)"
 fi
 
-# ══════════════════════════════════════════════════════════════════════════════
 heading "Step 2 — CA Identity"
-# ══════════════════════════════════════════════════════════════════════════════
 
 echo ""
 echo "  Configure your Certificate Authority identity."
 echo "  This is used in all issued certificates and the CA banner."
 echo ""
 
-# Datacenter / CA name
 while true; do
   read -rp "  Datacenter / CA name (e.g. SkillHive Datacenter): " CA_NAME
   [[ -n "$CA_NAME" ]] && break
   warn "Name cannot be empty"
 done
 
-# Internal DNS hostname for the CA
 while true; do
   DEFAULT_DNS="ca.$(hostname -d 2>/dev/null || echo internal)"
   read -rp "  CA internal DNS hostname [$DEFAULT_DNS]: " CA_DNS
@@ -125,18 +100,15 @@ while true; do
   [[ -n "$CA_DNS" ]] && break
 done
 
-# Port
 read -rp "  CA listening port [9000]: " CA_PORT
 CA_PORT="${CA_PORT:-9000}"
 
-# Provisioner email
 while true; do
   read -rp "  Provisioner email (admin contact): " CA_PROVISIONER
   [[ "$CA_PROVISIONER" =~ ^[^@]+@[^@]+\.[^@]+$ ]] && break
   warn "Enter a valid email address"
 done
 
-# CA key passphrase — used to encrypt root_ca_key
 echo ""
 echo "  Set a passphrase to encrypt the root CA key."
 echo "  This is the single most sensitive secret in your infrastructure."
@@ -149,7 +121,6 @@ while true; do
   warn "Passphrases do not match — try again"
 done
 
-# Renewal hour (cron)
 echo ""
 read -rp "  Daily renewal hour in UTC [3] (0-23): " RENEW_HOUR
 RENEW_HOUR="${RENEW_HOUR:-3}"
@@ -170,9 +141,7 @@ echo ""
 read -rp "  Proceed with installation? [Y/n] " confirm
 [[ "$confirm" =~ ^[Nn]$ ]] && echo "Aborted." && exit 0
 
-# ══════════════════════════════════════════════════════════════════════════════
 heading "Step 3 — Directory Structure"
-# ══════════════════════════════════════════════════════════════════════════════
 
 info "Creating CA directory structure at $CA_DIR..."
 
@@ -184,15 +153,12 @@ chmod 755 "$CA_DIR/commands"
 chmod 755 "$CA_DIR/lib"
 chmod 755 "$CA_DIR/logs"
 
-# Init empty registry if not present
 [[ ! -f "$CA_DIR/config/nodes.json" ]] && echo '{"nodes":[]}' > "$CA_DIR/config/nodes.json"
 chmod 600 "$CA_DIR/config/nodes.json"
 
 ok "Directory structure ready"
 
-# ══════════════════════════════════════════════════════════════════════════════
 heading "Step 4 — Install CLI Files"
-# ══════════════════════════════════════════════════════════════════════════════
 
 info "Copying CLI files..."
 
@@ -200,7 +166,6 @@ cp "$SCRIPT_DIR/ca"               "$BIN_DIR/ca"
 cp "$SCRIPT_DIR/commands/"*.sh    "$CA_DIR/commands/"
 cp "$SCRIPT_DIR/lib/"*.sh         "$CA_DIR/lib/"
 
-# Patch SCRIPT_DIR references inside commands to point to CA_DIR
 sed -i "s|SCRIPT_DIR=\"\$(cd \"\$(dirname \"\$0\")/..\" && pwd)\"|SCRIPT_DIR=\"$CA_DIR\"|g" \
   "$CA_DIR/commands/"*.sh 2>/dev/null || true
 
@@ -210,14 +175,11 @@ chmod +x "$CA_DIR/lib/"*.sh
 
 ok "CLI installed to $BIN_DIR/ca"
 
-# ══════════════════════════════════════════════════════════════════════════════
 heading "Step 5 — Initialise Step CA"
-# ══════════════════════════════════════════════════════════════════════════════
 
 info "Initialising CA: '$CA_NAME'..."
 echo ""
 
-# Write passphrase to temp file for step init
 PASS_TMP=$(mktemp)
 echo "$CA_PASSPHRASE" > "$PASS_TMP"
 chmod 600 "$PASS_TMP"
@@ -232,9 +194,7 @@ step ca init \
 echo ""
 ok "CA initialised"
 
-# ══════════════════════════════════════════════════════════════════════════════
 heading "Step 6 — Encrypt and Secure Root CA Key"
-# ══════════════════════════════════════════════════════════════════════════════
 
 ROOT_CA_KEY="$HOME/.step/secrets/root_ca_key"
 ROOT_CA_CERT="$HOME/.step/certs/root_ca.crt"
@@ -243,7 +203,6 @@ CA_PASS_FILE="$CA_DIR/config/ca_pass.txt"
 
 info "Encrypting root CA key with AES-256-CBC..."
 
-# Encrypt the root key using the passphrase
 openssl enc -aes-256-cbc -pbkdf2 -iter 600000 \
   -in  "$ROOT_CA_KEY" \
   -out "$ENCRYPTED_KEY" \
@@ -251,13 +210,10 @@ openssl enc -aes-256-cbc -pbkdf2 -iter 600000 \
 
 chmod 600 "$ENCRYPTED_KEY"
 
-# Store passphrase securely for automated renewal
-# (renewal needs to decrypt the key to sign certs)
 cp "$PASS_TMP" "$CA_PASS_FILE"
 chmod 600 "$CA_PASS_FILE"
 chown root:root "$CA_PASS_FILE"
 
-# Verify encryption works (decrypt to /dev/null)
 if openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -d \
   -in "$ENCRYPTED_KEY" -pass "file:$CA_PASS_FILE" > /dev/null 2>&1; then
   ok "Encryption verified — key decrypts successfully"
@@ -282,7 +238,6 @@ else
   warn "Plaintext key kept at $ROOT_CA_KEY — consider securing it"
 fi
 
-# Write CA config summary used by renew.sh
 cat > "$CA_DIR/config/ca.conf" << CONF
 CA_NAME="$CA_NAME"
 CA_DNS="$CA_DNS"
@@ -298,19 +253,13 @@ CONF
 chmod 600 "$CA_DIR/config/ca.conf"
 ok "CA config written to $CA_DIR/config/ca.conf"
 
-# ══════════════════════════════════════════════════════════════════════════════
 heading "Step 7 — Configure Cron for Automatic Renewal"
-# ══════════════════════════════════════════════════════════════════════════════
 
 info "Writing cron job for daily renewal at ${RENEW_HOUR}:00 UTC..."
 
-# Add random minute jitter so if multiple CA nodes ever exist they don't collide
 JITTER=$((RANDOM % 30))
 
 cat > "$CRON_FILE" << CRON
-# ca — automatic daily certificate renewal
-# Generated by ca installer on $(date -u '+%Y-%m-%d %H:%M:%S UTC')
-# Renews all node certs, pushes them, reloads nginx
 
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
@@ -322,11 +271,8 @@ chmod 644 "$CRON_FILE"
 ok "Cron job written to $CRON_FILE"
 ok "Renewal scheduled: daily at ${RENEW_HOUR}:${JITTER} UTC"
 
-# ══════════════════════════════════════════════════════════════════════════════
 heading "Step 8 — Finalise Permissions"
-# ══════════════════════════════════════════════════════════════════════════════
 
-# Lock down everything under CA_DIR to root only
 chown -R root:root "$CA_DIR"
 chmod 700 "$CA_DIR/keys"
 chmod 600 "$CA_DIR/keys/"* 2>/dev/null || true
@@ -337,9 +283,7 @@ chmod 755 "$CA_DIR/lib/"*.sh
 
 ok "Permissions locked down"
 
-# ══════════════════════════════════════════════════════════════════════════════
 heading "Done"
-# ══════════════════════════════════════════════════════════════════════════════
 
 echo ""
 echo -e "${BOLD}╔══════════════════════════════════════════════════════════════╗${RESET}"
