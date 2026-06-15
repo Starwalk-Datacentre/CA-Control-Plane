@@ -17,9 +17,7 @@ heading() { echo -e "\n${BOLD}$*${RESET}"; }
 if [[ -f /etc/os-release ]]; then
   . /etc/os-release
   DISTRO_ID="${ID,,}"
-  DISTRO_ID_LIKE="${ID_LIKE,,}"
-  if [[ ! "$DISTRO_ID" =~ ^(ubuntu|debian)$ ]] \
-  && [[ ! "$DISTRO_ID_LIKE" =~ debian ]]; then
+  if [[ ! "$DISTRO_ID" =~ ^(ubuntu|debian)$ ]]; then
     fail "Control plane requires Ubuntu or Debian. Detected: $DISTRO_ID"
   fi
 else

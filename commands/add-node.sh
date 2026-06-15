@@ -8,6 +8,15 @@ KEYS_DIR="$SCRIPT_DIR/keys"
 REGISTRY="$SCRIPT_DIR/config/nodes.json"
 CERT_USER="cert"
 
+# Common SSH options — no host key checking during bootstrap (no known_hosts yet)
+SSH_OPTS=(
+  -o StrictHostKeyChecking=no
+  -o UserKnownHostsFile=/dev/null
+  -o ConnectTimeout=10
+  -o BatchMode=no        # sshpass needs this off for password auth
+  -o LogLevel=ERROR      # suppress "Warning: Permanently added..." noise
+)
+
 usage() {
   cat <<EOF
 Usage:
@@ -43,6 +52,19 @@ done
 [[ -z "$BUSER" ]] && echo "[✗] --user required"  && exit 1
 [[ -z "$BPASS" ]] && echo "[✗] --pass required"  && exit 1
 
+# ── Helper: run a command block on the node via bootstrap credentials ───────
+# Usage: bootstrap_ssh <script>
+# No -t: we're scripting, not interactive. -t + heredoc stdin fight each other.
+# No sudo -S: bootstrap user has NOPASSWD:ALL — no password needed at all.
+bootstrap_ssh() {
+  sshpass -p "$BPASS" ssh \
+    "${SSH_OPTS[@]}" \
+    -p "$PORT" \
+    "${BUSER}@${IP}" \
+    "$@"
+}
+
+# ── Keypair ─────────────────────────────────────────────────────────────────
 NODE_KEY="$KEYS_DIR/${NAME}_ed25519"
 mkdir -p "$KEYS_DIR" "$(dirname "$REGISTRY")"
 
@@ -60,6 +82,7 @@ chmod 644 "${NODE_KEY}.pub"
 PUBKEY="$(cat "${NODE_KEY}.pub")"
 echo "[✓] Keypair generated"
 
+# ── Reachability check ───────────────────────────────────────────────────────
 echo "[*] Checking $IP:$PORT ..."
 
 if ! nc -z -w5 "$IP" "$PORT" 2>/dev/null; then
@@ -71,18 +94,16 @@ fi
 
 echo "[✓] Node reachable"
 
-echo "[*] Connecting via bootstrap credentials..."
+# ── Distro detection ─────────────────────────────────────────────────────────
+# Sentinel prefix "RESULT:" lets us grep past any stray ssh warnings that
+# bleed through even with LogLevel=ERROR (banner messages, MOTDs, etc.)
+echo "[*] Detecting node distro..."
 
-NODE_DISTRO_RAW="$(sshpass -p "$BPASS" ssh \
-  -o StrictHostKeyChecking=no \
-  -o UserKnownHostsFile=/dev/null \
-  -o ConnectTimeout=10 \
-  -p "$PORT" \
-  "${BUSER}@${IP}" \
-  bash -s << 'ENDSSH'
+RAW_DETECT="$(bootstrap_ssh bash << 'ENDSSH'
 . /etc/os-release
 DISTRO_ID="${ID,,}"
-DISTRO_ID_LIKE="${ID_LIKE,,}"
+DISTRO_ID_LIKE="${ID_LIKE:-}"
+DISTRO_ID_LIKE="${DISTRO_ID_LIKE,,}"
 
 if [[ "$DISTRO_ID" =~ ^(ubuntu|debian|linuxmint|pop)$ ]] \
 || [[ "$DISTRO_ID_LIKE" =~ debian ]]; then
@@ -97,29 +118,47 @@ else
   FAMILY="unknown"; SSH_SVC="sshd"
 fi
 
-echo "${FAMILY}|${SSH_SVC}"
+echo "RESULT:${FAMILY}|${SSH_SVC}"
 ENDSSH
 )"
 
-NODE_FAMILY="$(echo "$NODE_DISTRO_RAW" | tail -1 | cut -d'|' -f1)"
-NODE_SSH_SVC="$(echo "$NODE_DISTRO_RAW" | tail -1 | cut -d'|' -f2)"
-echo "[✓] Node distro: $NODE_FAMILY (ssh service: $NODE_SSH_SVC)"
+RESULT_LINE="$(echo "$RAW_DETECT" | grep '^RESULT:' | tail -1)"
+[[ -z "$RESULT_LINE" ]] && { echo "[✗] Could not detect node distro" >&2; exit 1; }
 
-sshpass -p "$BPASS" ssh \
-  -o StrictHostKeyChecking=no \
-  -o UserKnownHostsFile=/dev/null \
-  -o ConnectTimeout=10 \
-  -p "$PORT" \
-  "${BUSER}@${IP}" \
-  bash -s << EOF
-echo "$PUBKEY" | sudo tee -a /home/${CERT_USER}/.ssh/authorized_keys > /dev/null
+NODE_FAMILY="$(echo "$RESULT_LINE" | cut -d: -f2 | cut -d'|' -f1)"
+NODE_SSH_SVC="$(echo "$RESULT_LINE" | cut -d: -f2 | cut -d'|' -f2)"
+echo "[*] Node distro: $NODE_FAMILY (ssh service: $NODE_SSH_SVC)"
+
+# ── Install pubkey for cert user ─────────────────────────────────────────────
+# The bootstrap user has NOPASSWD:ALL sudo — just call sudo directly.
+# No -t (not interactive), no sudo -S (no password needed), no pipe chain.
+# We inject $PUBKEY and $CERT_USER via local heredoc expansion (unquoted EOF).
+echo "[*] Installing pubkey for $CERT_USER..."
+
+bootstrap_ssh bash << EOF
+set -euo pipefail
+
+# .ssh dir was created by cert-node install, but ensure it exists
+sudo mkdir -p /home/${CERT_USER}/.ssh
+sudo chmod 700 /home/${CERT_USER}/.ssh
+
+# Write pubkey — printf avoids any ambiguity with echo and special chars
+printf '%s\n' '${PUBKEY}' | sudo tee -a /home/${CERT_USER}/.ssh/authorized_keys > /dev/null
+
 sudo chmod 600 /home/${CERT_USER}/.ssh/authorized_keys
-sudo chown ${CERT_USER}:${CERT_USER} /home/${CERT_USER}/.ssh/authorized_keys
+# chown to uid:gid of the cert user — avoids hardcoding group name
+sudo chown \$(id -u ${CERT_USER}):\$(id -g ${CERT_USER}) \
+  /home/${CERT_USER}/.ssh \
+  /home/${CERT_USER}/.ssh/authorized_keys
+
 echo "[node] pubkey installed for ${CERT_USER}"
 EOF
 
 echo "[✓] Pubkey installed"
 
+# ── Verify key-based access as cert user ─────────────────────────────────────
+# Switch to BatchMode=yes here — if key auth fails we want an immediate error,
+# not a password prompt hang.
 echo "[*] Verifying key-based access as $CERT_USER ..."
 
 if ! ssh \
@@ -128,15 +167,18 @@ if ! ssh \
   -o UserKnownHostsFile=/dev/null \
   -o ConnectTimeout=10 \
   -o BatchMode=yes \
+  -o LogLevel=ERROR \
+  -p "$PORT" \
   "${CERT_USER}@${IP}" \
-  "echo '[node] auth ok as $(whoami) on $(hostname)'"; then
-  echo "[✗] Key-based auth failed — aborting"
+  "echo \"[node] auth ok as \$(whoami) on \$(hostname)\""; then
+  echo "[✗] Key-based auth failed — check sshd AuthorizedKeysFile config on the node"
   rm -f "$NODE_KEY" "${NODE_KEY}.pub"
   exit 1
 fi
 
 echo "[✓] Permanent access confirmed"
 
+# ── Register node ────────────────────────────────────────────────────────────
 echo "[*] Registering node..."
 
 TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -150,7 +192,6 @@ import json
 with open("$REGISTRY") as f:
     data = json.load(f)
 
-# Remove existing entry with same name if any
 data["nodes"] = [n for n in data["nodes"] if n["name"] != "$NAME"]
 
 data["nodes"].append({

@@ -72,8 +72,8 @@ with open("$REGISTRY", "w") as f:
 print(f"[✓] Service '$SERVICE' added to '$NODE'")
 print(f"")
 print(f"    Add a cert to it:")
-print(f"    ca add-cert --node $NODE --service $SERVICE \\")
-print(f"                --domain <domain> --type server \\")
-print(f"                --san <ip-or-hostname> [--san <more>] \\")
+print(f"    ca add-cert --node $NODE --service $SERVICE ")
+print(f"                --domain <domain> --type server ")
+print(f"                --san <ip-or-hostname> [--san <more>]")
 print(f"                [--peer <nodename>]")
 PYEOF
