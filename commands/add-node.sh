@@ -178,7 +178,18 @@ fi
 
 echo "[✓] Permanent access confirmed"
 
-# ── Register node ────────────────────────────────────────────────────────────
+echo "[*] Performing Cleanup..."
+
+bootstrap_ssh bash << EOF
+set -euo pipefail
+sudo sed -i '/# Bootstrap window - temporary/,/PermitTTY yes/d' /etc/ssh/sshd_config
+sudo sshd -t || { echo "[!] sshd config invalid after cleanup — NOT reloading" >&2; exit 1; }
+sudo systemctl reload ${NODE_SSH_SVC}
+sudo systemctl restart ${NODE_SSH_SVC}
+echo "[node] bootstrap port closed. exiting..."
+EOF
+
+
 echo "[*] Registering node..."
 
 TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

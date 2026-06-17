@@ -3,6 +3,7 @@
 
 set -euo pipefail
 
+DIR="$(pwd)"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
 
@@ -280,6 +281,11 @@ chmod 755 "$CA_DIR/commands/"*.sh
 chmod 755 "$CA_DIR/lib/"*.sh
 
 ok "Permissions locked down"
+
+ok "Cleaning Up!"
+
+cd "../"
+rm -rf CA-Control-Panel
 
 heading "Done"
 
