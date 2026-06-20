@@ -104,7 +104,7 @@ issue_and_push() {
     --profile leaf \
     --ca "$CA_CERT" \
     --ca-key "$PLAINTEXT_KEY" \
-    --no-password \
+    --ca-password-file "$SCRIPT_DIR/config/pass.txt"
     --insecure \
     --not-after 25h \
     --set "extendedKeyUsage=${eku}" \
