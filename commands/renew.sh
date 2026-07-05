@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="/opt/ca"
 REGISTRY="$SCRIPT_DIR/config/nodes.json"
 CA_CONF="$SCRIPT_DIR/config/ca.conf"
 
@@ -17,13 +17,13 @@ CA_CONF="$SCRIPT_DIR/config/ca.conf"
 source "$CA_CONF"
 
 usage() {
-  cat <<EOF
+  cat <<USAGE_EOF
 Usage:
   ca renew --route <name>      Renew the mTLS cert pair for a route
   ca renew --node <name>       Renew all certs (routes) touching a node
   ca renew --domain <domain>   Renew cert pair for a domain
   ca renew --all               Renew everything
-EOF
+USAGE_EOF
   exit 0
 }
 
@@ -42,20 +42,52 @@ done
 
 [[ -z "$NODE" && -z "$ROUTE" && -z "$DOMAIN" && "$ALL" == false ]] && usage
 
+# Required config values from /opt/ca/config/ca.conf
+: "${CA_KEY_ENC:?CA_KEY_ENC is not set in $CA_CONF}"
+: "${CA_PASS_FILE:?CA_PASS_FILE is not set in $CA_CONF}"
+: "${CA_CERT:?CA_CERT is not set in $CA_CONF}"
+: "${LOCAL_CERT_DIR:?LOCAL_CERT_DIR is not set in $CA_CONF}"
+: "${REMOTE_CERT_DIR:?REMOTE_CERT_DIR is not set in $CA_CONF}"
+: "${CA_CHAIN:? CA_CHAIN is not set in $CA_CONF}"
+[[ ! -f "$CA_KEY_ENC" ]] && echo "[✗] Encrypted CA key not found: $CA_KEY_ENC" && exit 1
+[[ ! -f "$CA_PASS_FILE" ]] && echo "[✗] CA password file not found: $CA_PASS_FILE" && exit 1
+[[ ! -f "$CA_CERT" ]] && echo "[✗] CA certificate not found: $CA_CERT" && exit 1
+[[ ! -f "$CA_CHAIN" ]] && echo "[] CA Chain certificate not found: $CA_CHAIN" && exit 1
+# Decrypt the custom openssl-enc encrypted CA key blob into a temporary key,
+# then normalize it into an unencrypted PEM private key that step can read.
+# This avoids all interactive password prompts.
+PLAINTEXT_KEY_RAW=$(mktemp)
 PLAINTEXT_KEY=$(mktemp)
-chmod 600 "$PLAINTEXT_KEY"
+chmod 600 "$PLAINTEXT_KEY_RAW" "$PLAINTEXT_KEY"
+
+cleanup_keys() {
+  shred -u "$PLAINTEXT_KEY_RAW" "$PLAINTEXT_KEY" 2>/dev/null || rm -f "$PLAINTEXT_KEY_RAW" "$PLAINTEXT_KEY"
+}
+trap cleanup_keys EXIT
 
 if ! openssl enc -aes-256-cbc -pbkdf2 -iter 600000 -d \
-  -in  "$CA_KEY_ENC" \
-  -out "$PLAINTEXT_KEY" \
+  -in "$CA_KEY_ENC" \
+  -out "$PLAINTEXT_KEY_RAW" \
   -pass "file:$CA_PASS_FILE" 2>/dev/null; then
-  rm -f "$PLAINTEXT_KEY"
-  echo "[✗] Failed to decrypt root CA key"
+  echo "[✗] Failed to decrypt root CA key. Check CA_PASS_FILE and CA_KEY_ENC."
   exit 1
 fi
 
-trap 'shred -u "$PLAINTEXT_KEY" 2>/dev/null || rm -f "$PLAINTEXT_KEY"' EXIT
-echo "[✓] Root CA key decrypted (ephemeral)"
+if ! openssl pkey \
+  -in "$PLAINTEXT_KEY_RAW" \
+  -passin "file:$CA_PASS_FILE" \
+  -out "$PLAINTEXT_KEY"; then
+  echo "[✗] Decrypted CA key is not a valid private key PEM after openssl enc decrypt."
+  echo "    CA_KEY_ENC may not contain a PEM private key encrypted with openssl enc."
+  exit 1
+fi
+
+if ! openssl pkey -in "$PLAINTEXT_KEY" -noout >/dev/null 2>&1; then
+  echo "[✗] Temporary CA key validation failed."
+  exit 1
+fi
+
+echo "[✓] Root CA key decrypted and normalized for this run only"
 
 get_node() {
   local node_name="$1"
@@ -72,10 +104,10 @@ PYEOF
 }
 
 issue_and_push() {
-  local cert_name="$1"   
-  local cn="$2"          
-  local sans_json="$3"   
-  local type="$4"        
+  local cert_name="$1"
+  local cn="$2"
+  local sans_json="$3"
+  local type="$4"
   local node_ip="$5"
   local node_port="$6"
   local cert_user="$7"
@@ -96,6 +128,7 @@ issue_and_push() {
     server) eku="serverAuth" ;;
     client) eku="clientAuth" ;;
     both)   eku="serverAuth,clientAuth" ;;
+    *) echo "[✗] Unknown cert type: $type"; exit 1 ;;
   esac
 
   step certificate create "$cn" \
@@ -104,7 +137,7 @@ issue_and_push() {
     --profile leaf \
     --ca "$CA_CERT" \
     --ca-key "$PLAINTEXT_KEY" \
-    --ca-password-file "$SCRIPT_DIR/config/pass.txt"
+    --no-password \
     --insecure \
     --not-after 25h \
     --set "extendedKeyUsage=${eku}" \
@@ -128,7 +161,7 @@ issue_and_push() {
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
     -P "$node_port" \
-    "$CA_CERT" "${cert_user}@${node_ip}:${REMOTE_CERT_DIR}/root_ca.crt"
+    "$CA_CHAIN" "${cert_user}@${node_ip}:${REMOTE_CERT_DIR}/root_ca.crt"
 
   ssh -i "$node_key" \
     -o StrictHostKeyChecking=no \
@@ -139,12 +172,12 @@ issue_and_push() {
     "mv ${REMOTE_CERT_DIR}/${cert_name}.crt.tmp ${REMOTE_CERT_DIR}/${cert_name}.crt && \
      mv ${REMOTE_CERT_DIR}/${cert_name}.key.tmp ${REMOTE_CERT_DIR}/${cert_name}.key"
 
-  echo "    [pushed]  ${cert_name}.crt/.key → ${node_ip}"
+  echo "    [pushed]  ${cert_name}.crt/.key -> ${node_ip}"
 }
 
 reload_nginx() {
   local node_json="$1"
-  local ip port cert_user node_key reload_cmd
+  local ip port cert_user node_key name reload_cmd
   ip=$(echo "$node_json"        | python3 -c "import sys,json; print(json.load(sys.stdin)['ip'])")
   port=$(echo "$node_json"      | python3 -c "import sys,json; print(json.load(sys.stdin).get('ssh_port',22))")
   cert_user=$(echo "$node_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['cert_user'])")
@@ -183,7 +216,7 @@ renew_route() {
 
   echo ""
   echo "[*] Route: $rname  ($domain)"
-  echo "    $outreach_node → $app_node ($app_ip:$app_port)"
+  echo "    $outreach_node -> $app_node ($app_ip:$app_port)"
 
   local outreach_json app_json
   outreach_json=$(get_node "$outreach_node")
@@ -246,22 +279,32 @@ PYEOF
   echo "[✓] Route '$rname' cert pair renewed"
 }
 
-# ── Dispatch ──────────────────────────────────────────────────────────────────
+# Dispatch
 echo ""
-echo "=== ca renew — $(date -u '+%Y-%m-%d %H:%M:%S UTC') ==="
+echo "=== ca renew - $(date -u '+%Y-%m-%d %H:%M:%S UTC') ==="
 
 if [[ "$ALL" == true ]]; then
   echo "[*] Renewing all routes..."
-  python3 - "$REGISTRY" << 'PYEOF' | while IFS= read -r route_json; do
+
+  mapfile -t routes < <(python3 - "$REGISTRY" << 'PYEOF'
 import json, sys
 with open(sys.argv[1]) as f:
     data = json.load(f)
+
 for route in data.get("routes", []):
     print(json.dumps(route))
 PYEOF
+)
+
+  echo "[*] Found ${#routes[@]} route(s)"
+
+  for route_json in "${routes[@]}"; do
+    route_name=$(echo "$route_json" | python3 -c "import sys,json; print(json.load(sys.stdin)['name'])")
+    echo ""
+    echo "[*] Renewing route from --all: $route_name"
+
     renew_route "$route_json"
   done
-
 elif [[ -n "$ROUTE" ]]; then
   route_json=$(python3 - "$REGISTRY" "$ROUTE" << 'PYEOF'
 import json, sys
@@ -269,7 +312,8 @@ with open(sys.argv[1]) as f:
     data = json.load(f)
 match = next((r for r in data.get("routes",[]) if r["name"] == sys.argv[2]), None)
 if not match:
-    print(f"[✗] Route '{sys.argv[2]}' not found", file=sys.stderr); sys.exit(1)
+    print(f"[✗] Route '{sys.argv[2]}' not found", file=sys.stderr)
+    sys.exit(1)
 print(json.dumps(match))
 PYEOF
   )
@@ -296,7 +340,8 @@ with open(sys.argv[1]) as f:
     data = json.load(f)
 match = next((r for r in data.get("routes",[]) if r["domain"] == sys.argv[2]), None)
 if not match:
-    print(f"[✗] No route found for domain '{sys.argv[2]}'", file=sys.stderr); sys.exit(1)
+    print(f"[✗] No route found for domain '{sys.argv[2]}'", file=sys.stderr)
+    sys.exit(1)
 print(json.dumps(match))
 PYEOF
   )

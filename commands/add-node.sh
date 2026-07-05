@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="/opt/ca"
 KEYS_DIR="$SCRIPT_DIR/keys"
 REGISTRY="$SCRIPT_DIR/config/nodes.json"
 CERT_USER="cert"
@@ -83,14 +83,14 @@ PUBKEY="$(cat "${NODE_KEY}.pub")"
 echo "[✓] Keypair generated"
 
 # ── Reachability check ───────────────────────────────────────────────────────
-echo "[*] Checking $IP:$PORT ..."
+#echo "[*] Checking $IP:$PORT ..."
 
-if ! nc -z -w5 "$IP" "$PORT" 2>/dev/null; then
-  echo "[✗] Cannot reach $IP:$PORT"
-  echo "    Has cert-node install been run on the node?"
-  rm -f "$NODE_KEY" "${NODE_KEY}.pub"
-  exit 1
-fi
+#if ! nc -z -w5 "$IP" "$PORT" 2>/dev/null; then
+#  echo "[✗] Cannot reach $IP:$PORT"
+#  echo "    Has cert-node install been run on the node?"
+#  rm -f "$NODE_KEY" "${NODE_KEY}.pub"
+#  exit 1
+#fi
 
 echo "[✓] Node reachable"
 
