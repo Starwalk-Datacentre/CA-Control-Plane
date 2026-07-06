@@ -161,13 +161,15 @@ heading "Step 4 — Install CLI Files"
 
 info "Copying CLI files..."
 
-cp "$SCRIPT_DIR/ca"               "$BIN_DIR/ca"
+cp "$SCRIPT_DIR/ca"               "$CA_DIR/ca"
 cp "$SCRIPT_DIR/commands/"*.sh    "$CA_DIR/commands/"
 cp "$SCRIPT_DIR/lib/"*.sh         "$CA_DIR/lib/"
 
 sed -i "s|SCRIPT_DIR=\"\$(cd \"\$(dirname \"\$0\")/..\" && pwd)\"|SCRIPT_DIR=\"$CA_DIR\"|g" \
   "$CA_DIR/commands/"*.sh 2>/dev/null || true
 
+chmod +x "$CA_DIR/ca"
+ln -s "$CA_DIR/ca" "$BIN_DIR/ca"
 chmod +x "$BIN_DIR/ca"
 chmod +x "$CA_DIR/commands/"*.sh
 chmod +x "$CA_DIR/lib/"*.sh
